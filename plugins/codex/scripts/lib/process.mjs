@@ -54,6 +54,20 @@ function looksLikeMissingProcessMessage(text) {
   return /not found|no running instance|cannot find|does not exist|no such process/i.test(text);
 }
 
+/** The command line of a running process, or "" when it is gone or cannot be read. */
+export function readProcessCommandLine(pid, options = {}) {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return "";
+  }
+  const runCommandImpl = options.runCommandImpl ?? runCommand;
+  const [command, args] =
+    (options.platform ?? process.platform) === "win32"
+      ? ["powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`]]
+      : ["ps", ["-ww", "-o", "args=", "-p", String(pid)]];
+  const result = runCommandImpl(command, args, { shell: false });
+  return result.error || result.status !== 0 ? "" : result.stdout.trim();
+}
+
 export function terminateProcessTree(pid, options = {}) {
   if (!Number.isFinite(pid)) {
     return { attempted: false, delivered: false, method: null };
@@ -66,7 +80,9 @@ export function terminateProcessTree(pid, options = {}) {
   if (platform === "win32") {
     const result = runCommandImpl("taskkill", ["/PID", String(pid), "/T", "/F"], {
       cwd: options.cwd,
-      env: options.env
+      env: options.env,
+      // Git Bash, picked up from SHELL, would rewrite /PID as a file path and taskkill would always fail.
+      shell: false
     });
 
     if (!result.error && result.status === 0) {
@@ -94,7 +110,15 @@ export function terminateProcessTree(pid, options = {}) {
       throw result.error;
     }
 
-    throw new Error(formatCommandFailure(result));
+    // taskkill also fails when a child was already exiting, and may then leave the parent.
+    try {
+      killImpl(pid);
+    } catch (error) {
+      if (error?.code !== "ESRCH") {
+        throw new Error(formatCommandFailure(result));
+      }
+    }
+    return { attempted: true, delivered: true, partial: true, method: "taskkill", result };
   }
 
   try {

@@ -6,7 +6,8 @@ import process from "node:process";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "./broker-endpoint.mjs";
-import { resolveStateDir } from "./state.mjs";
+import { loadState, resolveStateDir } from "./state.mjs";
+import { readProcessCommandLine, terminateProcessTree } from "./process.mjs";
 
 export const PID_FILE_ENV = "CODEX_COMPANION_APP_SERVER_PID_FILE";
 export const LOG_FILE_ENV = "CODEX_COMPANION_APP_SERVER_LOG_FILE";
@@ -26,6 +27,7 @@ export async function waitForBrokerEndpoint(endpoint, timeoutMs = 2000) {
   while (Date.now() - start < timeoutMs) {
     const ready = await new Promise((resolve) => {
       const socket = connectToEndpoint(endpoint);
+      socket.setTimeout(Math.max(1, timeoutMs - (Date.now() - start)), () => { socket.destroy(); resolve(false); });
       socket.on("connect", () => {
         socket.end();
         resolve(true);
@@ -40,9 +42,10 @@ export async function waitForBrokerEndpoint(endpoint, timeoutMs = 2000) {
   return false;
 }
 
-export async function sendBrokerShutdown(endpoint) {
+export async function sendBrokerShutdown(endpoint, timeoutMs = 500) {
   await new Promise((resolve) => {
     const socket = connectToEndpoint(endpoint);
+    socket.setTimeout(timeoutMs, () => { socket.destroy(); resolve(); });
     socket.setEncoding("utf8");
     socket.on("connect", () => {
       socket.write(`${JSON.stringify({ id: 1, method: "broker/shutdown", params: {} })}\n`);
@@ -64,6 +67,7 @@ export function spawnBrokerProcess({ scriptPath, cwd, endpoint, pidFile, logFile
     detached: true,
     stdio: ["ignore", logFd, logFd]
   });
+  child.on("error", () => {});
   child.unref();
   fs.closeSync(logFd);
   return child;
@@ -99,15 +103,24 @@ export function clearBrokerSession(cwd) {
   }
 }
 
-async function isBrokerEndpointReady(endpoint) {
+async function isBrokerEndpointReady(endpoint, timeoutMs = 150) {
   if (!endpoint) {
     return false;
   }
   try {
-    return await waitForBrokerEndpoint(endpoint, 150);
+    return await waitForBrokerEndpoint(endpoint, timeoutMs);
   } catch {
     return false;
   }
+}
+
+/** True only when the recorded pid is this broker: its own command line names its script and its pid file. */
+export function isBrokerProcess(session, readCommandLine = readProcessCommandLine) {
+  if (!session?.pidFile || !Number.isInteger(session.pid)) {
+    return false;
+  }
+  const commandLine = readCommandLine(session.pid);
+  return commandLine.includes("app-server-broker.mjs") && commandLine.includes(session.pidFile);
 }
 
 export async function ensureBrokerSession(cwd, options = {}) {
@@ -116,14 +129,25 @@ export async function ensureBrokerSession(cwd, options = {}) {
     return existing;
   }
 
+  if (existing && (await isBrokerEndpointReady(existing.endpoint, 1000))) {
+    return existing;
+  }
+
   if (existing) {
+    // Another caller may have replaced it while this one was probing.
+    const current = loadBrokerSession(cwd);
+    if (current && current.endpoint !== existing.endpoint && (await isBrokerEndpointReady(current.endpoint, 1000))) {
+      return current;
+    }
+    // A slow broker may still be running somebody's job: start a new one, and leave that one alone.
+    const busy = loadState(cwd).jobs.some((job) => job.status === "queued" || job.status === "running");
     teardownBrokerSession({
       endpoint: existing.endpoint ?? null,
       pidFile: existing.pidFile ?? null,
       logFile: existing.logFile ?? null,
       sessionDir: existing.sessionDir ?? null,
-      pid: existing.pid ?? null,
-      killProcess: options.killProcess ?? null
+      pid: !busy && isBrokerProcess(existing) ? existing.pid : null,
+      killProcess: options.killProcess ?? terminateProcessTree
     });
     clearBrokerSession(cwd);
   }
@@ -154,7 +178,7 @@ export async function ensureBrokerSession(cwd, options = {}) {
       logFile,
       sessionDir,
       pid: child.pid ?? null,
-      killProcess: options.killProcess ?? null
+      killProcess: options.killProcess ?? terminateProcessTree
     });
     return null;
   }
@@ -166,6 +190,11 @@ export async function ensureBrokerSession(cwd, options = {}) {
     sessionDir,
     pid: child.pid ?? null
   };
+  const winner = loadBrokerSession(cwd);
+  if (winner && (await isBrokerEndpointReady(winner.endpoint, 1000))) {
+    await sendBrokerShutdown(endpoint);
+    return winner;
+  }
   saveBrokerSession(cwd, session);
   return session;
 }

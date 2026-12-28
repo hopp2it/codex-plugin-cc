@@ -53,3 +53,32 @@ test("terminateProcessTree treats missing Windows processes as already stopped",
   assert.equal(outcome.result.status, 128);
   assert.match(outcome.result.stdout, /not found/i);
 });
+
+test("terminateProcessTree never sends taskkill through a shell", () => {
+  let seen = null;
+  terminateProcessTree(1234, {
+    platform: "win32",
+    runCommandImpl(command, args, options) {
+      seen = options;
+      return { command, args, status: 0, signal: null, stdout: "", stderr: "", error: null };
+    }
+  });
+  assert.equal(seen.shell, false);
+});
+
+test("terminateProcessTree finishes the parent when taskkill only stopped part of the tree", () => {
+  const partial = (command, args) => ({
+    command, args, status: 128, signal: null, stdout: "", error: null,
+    stderr: "ERROR: The process with PID 9 (child process of PID 1234) could not be terminated."
+  });
+  const killed = [];
+  const outcome = terminateProcessTree(1234, { platform: "win32", runCommandImpl: partial, killImpl: (pid) => killed.push(pid) });
+  assert.deepEqual(killed, [1234]);
+  assert.equal(outcome.delivered, true);
+
+  const gone = () => { throw Object.assign(new Error("gone"), { code: "ESRCH" }); };
+  assert.equal(terminateProcessTree(1234, { platform: "win32", runCommandImpl: partial, killImpl: gone }).delivered, true);
+
+  const refused = () => { throw Object.assign(new Error("refused"), { code: "EPERM" }); };
+  assert.throws(() => terminateProcessTree(1234, { platform: "win32", runCommandImpl: partial, killImpl: refused }), /could not be terminated/);
+});

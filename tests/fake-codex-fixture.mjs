@@ -272,9 +272,11 @@ if (args[0] !== "app-server") {
 }
 const bootState = loadState();
 bootState.appServerStarts = (bootState.appServerStarts || 0) + 1;
+bootState.appServerPid = process.pid;
 saveState(bootState);
 
 const rl = readline.createInterface({ input: process.stdin });
+if (BEHAVIOR === "ignore-eof") setInterval(() => {}, 1000);
 rl.on("line", (line) => {
   if (!line.trim()) {
     return;
@@ -299,6 +301,11 @@ rl.on("line", (line) => {
         break;
 
       case "config/read":
+        if (BEHAVIOR === "hang-config") {
+          state.configPending = true;
+          saveState(state);
+          break;
+        }
         if (BEHAVIOR === "config-read-fails") {
           throw new Error("config/read failed for cwd");
         }

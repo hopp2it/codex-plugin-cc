@@ -70,6 +70,7 @@ async function main() {
   let activeStreamSocket = null;
   let activeStreamThreadIds = null;
   const sockets = new Set();
+  let shuttingDown = null;
 
   function clearSocketOwnership(socket) {
     if (activeRequestSocket === socket) {
@@ -99,9 +100,15 @@ async function main() {
     }
   }
 
-  async function shutdown(server) {
+  function shutdown(server) {
+    shuttingDown ??= runShutdown(server);
+    return shuttingDown;
+  }
+
+  async function runShutdown(server) {
     for (const socket of sockets) {
       socket.end();
+      setTimeout(() => socket.destroy(), 250).unref();
     }
     await appClient.close().catch(() => {});
     await new Promise((resolve) => server.close(resolve));
@@ -116,6 +123,10 @@ async function main() {
   appClient.setNotificationHandler(routeNotification);
 
   const server = net.createServer((socket) => {
+    if (shuttingDown) {
+      socket.destroy();
+      return;
+    }
     sockets.add(socket);
     socket.setEncoding("utf8");
     let buffer = "";
@@ -140,6 +151,11 @@ async function main() {
             id: null,
             error: buildJsonRpcError(-32700, `Invalid JSON: ${error.message}`)
           });
+          continue;
+        }
+
+        if (appClient.exitResolved && message.id !== undefined) {
+          send(socket, { id: message.id, error: buildJsonRpcError(-32000, "codex app-server stopped.") });
           continue;
         }
 
@@ -188,7 +204,7 @@ async function main() {
           } catch (error) {
             send(socket, {
               id: message.id,
-              error: buildJsonRpcError(error.rpcCode ?? -32000, error.message)
+              error: buildJsonRpcError(error.rpcCode ?? -32000, appClient.exitResolved ? "codex app-server stopped." : error.message)
             });
           }
           continue;
@@ -210,7 +226,7 @@ async function main() {
         } catch (error) {
           send(socket, {
             id: message.id,
-            error: buildJsonRpcError(error.rpcCode ?? -32000, error.message)
+            error: buildJsonRpcError(error.rpcCode ?? -32000, appClient.exitResolved ? "codex app-server stopped." : error.message)
           });
           if (activeRequestSocket === socket) {
             activeRequestSocket = null;
@@ -231,6 +247,12 @@ async function main() {
       sockets.delete(socket);
       clearSocketOwnership(socket);
     });
+  });
+
+  appClient.exitPromise.then(async () => {
+    if (shuttingDown) return;
+    await shutdown(server);
+    process.exit(1);
   });
 
   process.on("SIGTERM", async () => {
