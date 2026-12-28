@@ -84,6 +84,9 @@ class AppServerClientBase {
    * @returns {Promise<import("./app-server-protocol").AppServerResponse<M>>}
    */
   request(method, params) {
+    if (this.exitResolved) {
+      return Promise.reject(this.exitError ?? new Error("codex app-server connection closed."));
+    }
     if (this.closed) {
       throw new Error("codex app-server client is closed.");
     }
@@ -195,6 +198,12 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
       windowsHide: true
     });
 
+    // close() waits for the process itself, so its fallback kill is not cut short by a closed pipe.
+    this.procExit = new Promise((resolve) => {
+      this.proc.once("exit", resolve);
+      this.proc.once("error", resolve);
+    });
+
     this.proc.stdout.setEncoding("utf8");
     this.proc.stderr.setEncoding("utf8");
 
@@ -218,6 +227,9 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
     });
 
     this.readline = readline.createInterface({ input: this.proc.stdout });
+    this.readline.on("close", () => {
+      this.handleExit(new Error("codex app-server connection closed."));
+    });
     this.readline.on("line", (line) => {
       this.handleLine(line);
     });
@@ -231,7 +243,7 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
 
   async close() {
     if (this.closed) {
-      await this.exitPromise;
+      await Promise.all([this.exitPromise, this.procExit]);
       return;
     }
 
@@ -262,7 +274,7 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
       }, 50).unref?.();
     }
 
-    await this.exitPromise;
+    await Promise.all([this.exitPromise, this.procExit]);
   }
 
   sendMessage(message) {

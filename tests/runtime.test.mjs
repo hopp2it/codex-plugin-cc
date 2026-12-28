@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import net from "node:net";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -7,7 +8,10 @@ import { fileURLToPath } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
-import { loadBrokerSession, saveBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
+import { ensureBrokerSession, loadBrokerSession, saveBrokerSession, sendBrokerShutdown, teardownBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
+import { createBrokerEndpoint, parseBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-endpoint.mjs";
+import { CodexAppServerClient } from "../plugins/codex/scripts/lib/app-server.mjs";
+import { terminateProcessTree } from "../plugins/codex/scripts/lib/process.mjs";
 import { resolveStateDir } from "../plugins/codex/scripts/lib/state.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -1545,7 +1549,7 @@ test("cancel stops an active background job and marks it cancelled", async (t) =
   const jobsDir = path.join(stateDir, "jobs");
   fs.mkdirSync(jobsDir, { recursive: true });
 
-  const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+  const sleeper = spawn(process.execPath, ["-e", "setTimeout(() => process.exit(0), 5000)"], {
     cwd: workspace,
     detached: true,
     stdio: "ignore"
@@ -1824,7 +1828,7 @@ test("session end fully cleans up jobs for the ending session", async (t) => {
   fs.writeFileSync(completedJobFile, JSON.stringify({ id: "review-completed" }, null, 2), "utf8");
   fs.writeFileSync(otherJobFile, JSON.stringify({ id: "review-other" }, null, 2), "utf8");
 
-  const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+  const sleeper = spawn(process.execPath, ["-e", "setTimeout(() => process.exit(0), 5000)"], {
     cwd: repo,
     detached: true,
     stdio: "ignore"
@@ -2256,4 +2260,163 @@ test("setup and status honor --cwd when reading shared session runtime", () => {
   const payload = JSON.parse(setup.stdout);
   assert.equal(payload.sessionRuntime.mode, "shared");
   assert.equal(payload.sessionRuntime.endpoint, "unix:/tmp/fake-broker.sock");
+});
+
+
+test("session end cleans other workspace jobs and skips malformed and busy workspaces", async () => {
+  const own = makeTempDir();
+  const other = makeTempDir();
+  const busy = makeTempDir();
+  const data = makeTempDir();
+  const previous = process.env.CLAUDE_PLUGIN_DATA;
+  process.env.CLAUDE_PLUGIN_DATA = data;
+  const otherDir = resolveStateDir(other);
+  const busyDir = resolveStateDir(busy);
+  if (previous === undefined) delete process.env.CLAUDE_PLUGIN_DATA;
+  else process.env.CLAUDE_PLUGIN_DATA = previous;
+  const servers = [];
+  const stopped = [];
+  try {
+    for (const [dir, keep] of [[otherDir, false], [busyDir, true]]) {
+      fs.mkdirSync(dir, { recursive: true });
+      const socketDir = makeTempDir();
+      const endpoint = createBrokerEndpoint(socketDir);
+      const server = net.createServer((socket) => socket.on("data", () => {
+        stopped.push(dir);
+        socket.end('{"id":1,"result":{}}\n');
+      }));
+      await new Promise((resolve, reject) => server.once("error", reject).listen(parseBrokerEndpoint(endpoint).path, resolve));
+      servers.push(server);
+      fs.writeFileSync(path.join(dir, "broker.json"), JSON.stringify({ endpoint }));
+      fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify({ jobs: [
+        { id: "finished", sessionId: "ending", status: "completed" },
+        ...(keep ? [{ id: "active", sessionId: "other", status: "running" }] : [])
+      ] }));
+    }
+    const malformed = path.join(data, "state", "broken");
+    fs.mkdirSync(malformed, { recursive: true });
+    fs.writeFileSync(path.join(malformed, "state.json"), "{");
+    const child = spawn(process.execPath, [SESSION_HOOK, "SessionEnd"], {
+      cwd: own, env: { ...process.env, CLAUDE_PLUGIN_DATA: data }, stdio: ["pipe", "ignore", "pipe"]
+    });
+    child.stdin.end(JSON.stringify({ cwd: own, session_id: "ending" }));
+    const code = await new Promise((resolve, reject) => { child.on("error", reject); child.on("exit", resolve); });
+    assert.equal(code, 0);
+    assert.deepEqual(stopped, [otherDir]);
+    assert.equal(fs.existsSync(path.join(otherDir, "broker.json")), false);
+    assert.equal(fs.existsSync(path.join(busyDir, "broker.json")), true);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(otherDir, "state.json"))).jobs, []);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(busyDir, "state.json"))).jobs.map((job) => job.id), ["active"]);
+  } finally {
+    for (const server of servers) await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("a slow existing broker is reused after a longer probe", async () => {
+  const cwd = makeTempDir();
+  const sessionDir = makeTempDir();
+  const endpoint = createBrokerEndpoint(sessionDir);
+  const session = { endpoint, sessionDir, pidFile: path.join(sessionDir, "broker.pid"), pid: process.pid };
+  saveBrokerSession(cwd, session);
+  const server = net.createServer((socket) => socket.end());
+  const listening = new Promise((resolve, reject) => {
+    setTimeout(() => server.once("error", reject).listen(parseBrokerEndpoint(endpoint).path, resolve), 300);
+  });
+  try {
+    assert.deepEqual(await ensureBrokerSession(cwd), session);
+    await listening;
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(resolveStateDir(cwd), { recursive: true, force: true });
+  }
+});
+
+test("unresponsive broker is killed only when its pid file matches", async () => {
+  for (const matches of [true, false]) {
+    const cwd = makeTempDir();
+    const sessionDir = makeTempDir();
+    const pidFile = path.join(sessionDir, "broker.pid");
+    const pid = 987654;
+    fs.writeFileSync(pidFile, String(matches ? pid : pid + 1));
+    saveBrokerSession(cwd, { endpoint: createBrokerEndpoint(sessionDir), sessionDir, pidFile, pid });
+    const killed = [];
+    await ensureBrokerSession(cwd, { timeoutMs: 1, killProcess: (value) => { killed.push(value); if (value !== pid) terminateProcessTree(value); } });
+    assert.equal(killed.includes(pid), matches);
+    fs.rmSync(resolveStateDir(cwd), { recursive: true, force: true });
+  }
+});
+
+
+test("a stopped app-server fails a waiting request and a later client gets a new broker", async (t) => {
+  const cwd = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "hang-config");
+  const env = buildEnv(binDir);
+  const fakeStateFile = path.join(binDir, "fake-codex-state.json");
+  let broker;
+  let client;
+  t.after(() => {
+    if (client?.socket) client.socket.destroy();
+    if (broker) teardownBrokerSession({ ...broker, killProcess: terminateProcessTree });
+    fs.rmSync(resolveStateDir(cwd), { recursive: true, force: true });
+  });
+  broker = await ensureBrokerSession(cwd, { env, timeoutMs: 10000 });
+  assert.ok(broker);
+  const firstPid = broker.pid;
+  client = await CodexAppServerClient.connect(cwd, { brokerEndpoint: broker.endpoint });
+  const request = client.request("config/read", {});
+  const fakeState = await waitFor(() => {
+    const state = JSON.parse(fs.readFileSync(fakeStateFile, "utf8"));
+    return state.configPending && state;
+  });
+  process.kill(fakeState.appServerPid);
+  await assert.rejects(Promise.race([request, new Promise((_, reject) => setTimeout(() => reject(new Error("request timed out")), 3000))]), /app-server stopped/i);
+  await waitFor(() => !fs.existsSync(broker.pidFile), { timeoutMs: 3000 });
+  broker = await ensureBrokerSession(cwd, { env, timeoutMs: 10000 });
+  assert.ok(broker);
+  assert.notEqual(broker.pid, firstPid);
+  const next = await CodexAppServerClient.connect(cwd, { brokerEndpoint: broker.endpoint });
+  await next.close();
+});
+
+
+test("a broker that shuts down does not leave an app-server that ignores a closed stdin", async (t) => {
+  const cwd = makeTempDir();
+  const binDir = makeTempDir();
+  installFakeCodex(binDir, "ignore-eof");
+  const fakeStateFile = path.join(binDir, "fake-codex-state.json");
+  const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const broker = await ensureBrokerSession(cwd, { env: buildEnv(binDir), timeoutMs: 10000 });
+  assert.ok(broker);
+  const { appServerPid } = JSON.parse(fs.readFileSync(fakeStateFile, "utf8"));
+  t.after(() => {
+    if (alive(appServerPid)) process.kill(appServerPid);
+    teardownBrokerSession({ ...broker, killProcess: terminateProcessTree });
+    fs.rmSync(resolveStateDir(cwd), { recursive: true, force: true });
+  });
+  assert.equal(alive(appServerPid), true);
+  await sendBrokerShutdown(broker.endpoint, 5000);
+  await waitFor(() => !alive(broker.pid) && !alive(appServerPid), { timeoutMs: 5000 });
+});
+
+test("a null killProcess uses the default process-tree termination", async (t) => {
+  const cwd = makeTempDir();
+  const sessionDir = makeTempDir();
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => process.exit(0), 5000)"], {
+    detached: true, stdio: "ignore", windowsHide: true
+  });
+  child.on("error", () => {});
+  t.after(() => {
+    if (child.pid && child.exitCode === null && child.signalCode === null) {
+      try { terminateProcessTree(child.pid); } catch { try { child.kill(); } catch {} }
+    }
+    fs.rmSync(resolveStateDir(cwd), { recursive: true, force: true });
+  });
+  await new Promise((resolve, reject) => { child.once("spawn", resolve); child.once("error", reject); });
+  const exited = new Promise((resolve) => child.once("exit", resolve));
+  const pidFile = path.join(sessionDir, "broker.pid");
+  fs.writeFileSync(pidFile, String(child.pid));
+  saveBrokerSession(cwd, { endpoint: createBrokerEndpoint(sessionDir), sessionDir, pidFile, pid: child.pid });
+  await ensureBrokerSession(cwd, { timeoutMs: 1, killProcess: null });
+  await Promise.race([exited, new Promise((_, reject) => setTimeout(() => reject(new Error("process was not terminated")), 3000))]);
 });

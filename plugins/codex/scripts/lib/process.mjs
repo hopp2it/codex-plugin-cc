@@ -66,7 +66,9 @@ export function terminateProcessTree(pid, options = {}) {
   if (platform === "win32") {
     const result = runCommandImpl("taskkill", ["/PID", String(pid), "/T", "/F"], {
       cwd: options.cwd,
-      env: options.env
+      env: options.env,
+      // Git Bash, picked up from SHELL, would rewrite /PID as a file path and taskkill would always fail.
+      shell: false
     });
 
     if (!result.error && result.status === 0) {
@@ -94,7 +96,15 @@ export function terminateProcessTree(pid, options = {}) {
       throw result.error;
     }
 
-    throw new Error(formatCommandFailure(result));
+    // taskkill also fails when a child was already exiting, and may then leave the parent.
+    try {
+      killImpl(pid);
+    } catch (error) {
+      if (error?.code !== "ESRCH") {
+        throw new Error(formatCommandFailure(result));
+      }
+    }
+    return { attempted: true, delivered: true, method: "taskkill", result };
   }
 
   try {

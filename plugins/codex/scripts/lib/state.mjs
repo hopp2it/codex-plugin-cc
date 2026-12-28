@@ -26,6 +26,21 @@ function defaultState() {
   };
 }
 
+function stateRootDir() {
+  const pluginDataDir = process.env[PLUGIN_DATA_ENV];
+  return pluginDataDir ? path.join(pluginDataDir, "state") : FALLBACK_STATE_ROOT_DIR;
+}
+
+export function listStateDirs() {
+  try {
+    return fs.readdirSync(stateRootDir(), { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => path.join(stateRootDir(), entry.name));
+  } catch {
+    return [];
+  }
+}
+
 export function resolveStateDir(cwd) {
   const workspaceRoot = resolveWorkspaceRoot(cwd);
   let canonicalWorkspaceRoot = workspaceRoot;
@@ -38,9 +53,7 @@ export function resolveStateDir(cwd) {
   const slugSource = path.basename(workspaceRoot) || "workspace";
   const slug = slugSource.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "workspace";
   const hash = createHash("sha256").update(canonicalWorkspaceRoot).digest("hex").slice(0, 16);
-  const pluginDataDir = process.env[PLUGIN_DATA_ENV];
-  const stateRoot = pluginDataDir ? path.join(pluginDataDir, "state") : FALLBACK_STATE_ROOT_DIR;
-  return path.join(stateRoot, `${slug}-${hash}`);
+  return path.join(stateRootDir(), `${slug}-${hash}`);
 }
 
 export function resolveStateFile(cwd) {
@@ -56,7 +69,11 @@ export function ensureStateDir(cwd) {
 }
 
 export function loadState(cwd) {
-  const stateFile = resolveStateFile(cwd);
+  return loadStateDir(resolveStateDir(cwd));
+}
+
+export function loadStateDir(stateDir) {
+  const stateFile = path.join(stateDir, STATE_FILE_NAME);
   if (!fs.existsSync(stateFile)) {
     return defaultState();
   }
@@ -90,8 +107,13 @@ function removeFileIfExists(filePath) {
 }
 
 export function saveState(cwd, state) {
-  const previousJobs = loadState(cwd).jobs;
-  ensureStateDir(cwd);
+  return saveStateDir(resolveStateDir(cwd), state);
+}
+
+export function saveStateDir(stateDir, state) {
+  const previousJobs = loadStateDir(stateDir).jobs;
+  const jobsDir = path.join(stateDir, JOBS_DIR_NAME);
+  fs.mkdirSync(jobsDir, { recursive: true });
   const nextJobs = pruneJobs(state.jobs ?? []);
   const nextState = {
     version: STATE_VERSION,
@@ -107,11 +129,11 @@ export function saveState(cwd, state) {
     if (retainedIds.has(job.id)) {
       continue;
     }
-    removeJobFile(resolveJobFile(cwd, job.id));
+    removeJobFile(path.join(jobsDir, `${job.id}.json`));
     removeFileIfExists(job.logFile);
   }
 
-  fs.writeFileSync(resolveStateFile(cwd), `${JSON.stringify(nextState, null, 2)}\n`, "utf8");
+  fs.writeFileSync(path.join(stateDir, STATE_FILE_NAME), `${JSON.stringify(nextState, null, 2)}\n`, "utf8");
   return nextState;
 }
 
