@@ -6,8 +6,8 @@ import process from "node:process";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "./broker-endpoint.mjs";
-import { resolveStateDir } from "./state.mjs";
-import { terminateProcessTree } from "./process.mjs";
+import { loadState, resolveStateDir } from "./state.mjs";
+import { readProcessCommandLine, terminateProcessTree } from "./process.mjs";
 
 export const PID_FILE_ENV = "CODEX_COMPANION_APP_SERVER_PID_FILE";
 export const LOG_FILE_ENV = "CODEX_COMPANION_APP_SERVER_LOG_FILE";
@@ -114,6 +114,15 @@ async function isBrokerEndpointReady(endpoint, timeoutMs = 150) {
   }
 }
 
+/** True only when the recorded pid is this broker: its own command line names its script and its pid file. */
+export function isBrokerProcess(session, readCommandLine = readProcessCommandLine) {
+  if (!session?.pidFile || !Number.isInteger(session.pid)) {
+    return false;
+  }
+  const commandLine = readCommandLine(session.pid);
+  return commandLine.includes("app-server-broker.mjs") && commandLine.includes(session.pidFile);
+}
+
 export async function ensureBrokerSession(cwd, options = {}) {
   const existing = loadBrokerSession(cwd);
   if (existing && (await isBrokerEndpointReady(existing.endpoint))) {
@@ -125,19 +134,19 @@ export async function ensureBrokerSession(cwd, options = {}) {
   }
 
   if (existing) {
-    let matches = false;
-    try {
-      matches = Number(fs.readFileSync(existing.pidFile, "utf8").trim()) === existing.pid &&
-        path.dirname(existing.pidFile) === existing.sessionDir;
-    } catch {
-      // An unconfirmed pid may belong to another process.
+    // Another caller may have replaced it while this one was probing.
+    const current = loadBrokerSession(cwd);
+    if (current && current.endpoint !== existing.endpoint && (await isBrokerEndpointReady(current.endpoint, 1000))) {
+      return current;
     }
+    // A slow broker may still be running somebody's job: start a new one, and leave that one alone.
+    const busy = loadState(cwd).jobs.some((job) => job.status === "queued" || job.status === "running");
     teardownBrokerSession({
       endpoint: existing.endpoint ?? null,
       pidFile: existing.pidFile ?? null,
       logFile: existing.logFile ?? null,
       sessionDir: existing.sessionDir ?? null,
-      pid: matches ? existing.pid : null,
+      pid: !busy && isBrokerProcess(existing) ? existing.pid : null,
       killProcess: options.killProcess ?? terminateProcessTree
     });
     clearBrokerSession(cwd);
@@ -181,6 +190,11 @@ export async function ensureBrokerSession(cwd, options = {}) {
     sessionDir,
     pid: child.pid ?? null
   };
+  const winner = loadBrokerSession(cwd);
+  if (winner && (await isBrokerEndpointReady(winner.endpoint, 1000))) {
+    await sendBrokerShutdown(endpoint);
+    return winner;
+  }
   saveBrokerSession(cwd, session);
   return session;
 }

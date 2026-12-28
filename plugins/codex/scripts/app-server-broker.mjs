@@ -70,7 +70,7 @@ async function main() {
   let activeStreamSocket = null;
   let activeStreamThreadIds = null;
   const sockets = new Set();
-  let shuttingDown = false;
+  let shuttingDown = null;
 
   function clearSocketOwnership(socket) {
     if (activeRequestSocket === socket) {
@@ -100,8 +100,12 @@ async function main() {
     }
   }
 
-  async function shutdown(server) {
-    shuttingDown = true;
+  function shutdown(server) {
+    shuttingDown ??= runShutdown(server);
+    return shuttingDown;
+  }
+
+  async function runShutdown(server) {
     for (const socket of sockets) {
       socket.end();
       setTimeout(() => socket.destroy(), 250).unref();
@@ -119,6 +123,10 @@ async function main() {
   appClient.setNotificationHandler(routeNotification);
 
   const server = net.createServer((socket) => {
+    if (shuttingDown) {
+      socket.destroy();
+      return;
+    }
     sockets.add(socket);
     socket.setEncoding("utf8");
     let buffer = "";

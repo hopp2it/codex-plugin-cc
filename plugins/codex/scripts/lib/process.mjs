@@ -54,6 +54,20 @@ function looksLikeMissingProcessMessage(text) {
   return /not found|no running instance|cannot find|does not exist|no such process/i.test(text);
 }
 
+/** The command line of a running process, or "" when it is gone or cannot be read. */
+export function readProcessCommandLine(pid, options = {}) {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return "";
+  }
+  const runCommandImpl = options.runCommandImpl ?? runCommand;
+  const [command, args] =
+    (options.platform ?? process.platform) === "win32"
+      ? ["powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`]]
+      : ["ps", ["-ww", "-o", "args=", "-p", String(pid)]];
+  const result = runCommandImpl(command, args, { shell: false });
+  return result.error || result.status !== 0 ? "" : result.stdout.trim();
+}
+
 export function terminateProcessTree(pid, options = {}) {
   if (!Number.isFinite(pid)) {
     return { attempted: false, delivered: false, method: null };
@@ -104,7 +118,7 @@ export function terminateProcessTree(pid, options = {}) {
         throw new Error(formatCommandFailure(result));
       }
     }
-    return { attempted: true, delivered: true, method: "taskkill", result };
+    return { attempted: true, delivered: true, partial: true, method: "taskkill", result };
   }
 
   try {

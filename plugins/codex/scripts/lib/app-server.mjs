@@ -199,10 +199,16 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
     });
 
     // close() waits for the process itself, so its fallback kill is not cut short by a closed pipe.
-    this.procExit = new Promise((resolve) => {
+    // A process that survives the kill must not hold close() open for ever.
+    const exited = new Promise((resolve) => {
       this.proc.once("exit", resolve);
       this.proc.once("error", resolve);
     });
+    this.waitForProcExit = () => {
+      let timer;
+      const limit = new Promise((resolve) => { timer = setTimeout(resolve, 5000); });
+      return Promise.race([exited, limit]).finally(() => clearTimeout(timer));
+    };
 
     this.proc.stdout.setEncoding("utf8");
     this.proc.stderr.setEncoding("utf8");
@@ -243,7 +249,7 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
 
   async close() {
     if (this.closed) {
-      await Promise.all([this.exitPromise, this.procExit]);
+      await this.waitForProcExit();
       return;
     }
 
@@ -274,7 +280,7 @@ class SpawnedCodexAppServerClient extends AppServerClientBase {
       }, 50).unref?.();
     }
 
-    await Promise.all([this.exitPromise, this.procExit]);
+    await this.waitForProcExit();
   }
 
   sendMessage(message) {

@@ -7,6 +7,7 @@ import path from "node:path";
 import { terminateProcessTree } from "./lib/process.mjs";
 import { BROKER_ENDPOINT_ENV } from "./lib/app-server.mjs";
 import {
+  isBrokerProcess,
   LOG_FILE_ENV,
   PID_FILE_ENV,
   sendBrokerShutdown,
@@ -87,9 +88,11 @@ async function handleSessionEnd(input) {
           logFile: process.env[LOG_FILE_ENV] ?? null };
       }
       if (!otherActive && brokerSession?.endpoint) await sendBrokerShutdown(brokerSession.endpoint);
-      cleanupSessionJobs(stateDir, state, sessionId);
+      // Read again: another session may have recorded a job while the broker was closing.
+      cleanupSessionJobs(stateDir, loadStateDir(stateDir), sessionId);
       if (!otherActive) {
-        teardownBrokerSession({ ...brokerSession, killProcess: terminateProcessTree });
+        const pid = isBrokerProcess(brokerSession) ? brokerSession.pid : null;
+        teardownBrokerSession({ ...brokerSession, pid, killProcess: terminateProcessTree });
         if (fs.existsSync(brokerFile)) fs.unlinkSync(brokerFile);
       }
     } catch {

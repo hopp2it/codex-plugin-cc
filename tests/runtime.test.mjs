@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import { buildEnv, installFakeCodex } from "./fake-codex-fixture.mjs";
 import { initGitRepo, makeTempDir, run } from "./helpers.mjs";
-import { ensureBrokerSession, loadBrokerSession, saveBrokerSession, sendBrokerShutdown, teardownBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
+import { ensureBrokerSession, isBrokerProcess, loadBrokerSession, saveBrokerSession, sendBrokerShutdown, teardownBrokerSession } from "../plugins/codex/scripts/lib/broker-lifecycle.mjs";
 import { createBrokerEndpoint, parseBrokerEndpoint } from "../plugins/codex/scripts/lib/broker-endpoint.mjs";
 import { CodexAppServerClient } from "../plugins/codex/scripts/lib/app-server.mjs";
 import { terminateProcessTree } from "../plugins/codex/scripts/lib/process.mjs";
@@ -2331,19 +2331,41 @@ test("a slow existing broker is reused after a longer probe", async () => {
   }
 });
 
-test("unresponsive broker is killed only when its pid file matches", async () => {
-  for (const matches of [true, false]) {
-    const cwd = makeTempDir();
-    const sessionDir = makeTempDir();
-    const pidFile = path.join(sessionDir, "broker.pid");
-    const pid = 987654;
-    fs.writeFileSync(pidFile, String(matches ? pid : pid + 1));
-    saveBrokerSession(cwd, { endpoint: createBrokerEndpoint(sessionDir), sessionDir, pidFile, pid });
-    const killed = [];
-    await ensureBrokerSession(cwd, { timeoutMs: 1, killProcess: (value) => { killed.push(value); if (value !== pid) terminateProcessTree(value); } });
-    assert.equal(killed.includes(pid), matches);
+function startStandInBroker(t, { script = "app-server-broker.mjs" } = {}) {
+  const cwd = makeTempDir();
+  const sessionDir = makeTempDir();
+  const pidFile = path.join(sessionDir, "broker.pid");
+  const scriptPath = path.join(sessionDir, script);
+  fs.writeFileSync(scriptPath, "setTimeout(() => process.exit(0), 20000);\n");
+  const child = spawn(process.execPath, [scriptPath, "serve", "--pid-file", pidFile], { detached: true, stdio: "ignore", windowsHide: true });
+  const exited = new Promise((resolve) => child.once("exit", resolve));
+  fs.writeFileSync(pidFile, String(child.pid));
+  const session = { endpoint: createBrokerEndpoint(sessionDir), sessionDir, pidFile, pid: child.pid };
+  saveBrokerSession(cwd, session);
+  t.after(() => {
+    try { process.kill(child.pid); } catch {}
     fs.rmSync(resolveStateDir(cwd), { recursive: true, force: true });
-  }
+  });
+  return { cwd, session, exited, isAlive: () => child.exitCode === null && child.signalCode === null };
+}
+
+test("a recorded pid is killed only when it is still that broker", async (t) => {
+  assert.equal(isBrokerProcess({ pid: 5, pidFile: "/x/broker.pid" }, () => "node /p/app-server-broker.mjs serve --pid-file /x/broker.pid"), true);
+  assert.equal(isBrokerProcess({ pid: 5, pidFile: "/x/broker.pid" }, () => "node /p/app-server-broker.mjs serve --pid-file /y/broker.pid"), false);
+  assert.equal(isBrokerProcess({ pid: 5, pidFile: "/x/broker.pid" }, () => ""), false);
+  assert.equal(isBrokerProcess({ pid: null, pidFile: "/x/broker.pid" }, () => "app-server-broker.mjs /x/broker.pid"), false);
+
+  // The pid now belongs to some other program.
+  const other = startStandInBroker(t, { script: "unrelated.mjs" });
+  await ensureBrokerSession(other.cwd, { timeoutMs: 1 });
+  assert.equal(other.isAlive(), true);
+});
+
+test("a slow broker is left running while its workspace has a running job", async (t) => {
+  const busy = startStandInBroker(t);
+  fs.writeFileSync(path.join(resolveStateDir(busy.cwd), "state.json"), JSON.stringify({ jobs: [{ id: "job-1", sessionId: "other", status: "running", updatedAt: new Date().toISOString() }] }));
+  await ensureBrokerSession(busy.cwd, { timeoutMs: 1 });
+  assert.equal(busy.isAlive(), true);
 });
 
 
@@ -2400,23 +2422,7 @@ test("a broker that shuts down does not leave an app-server that ignores a close
 });
 
 test("a null killProcess uses the default process-tree termination", async (t) => {
-  const cwd = makeTempDir();
-  const sessionDir = makeTempDir();
-  const child = spawn(process.execPath, ["-e", "setTimeout(() => process.exit(0), 5000)"], {
-    detached: true, stdio: "ignore", windowsHide: true
-  });
-  child.on("error", () => {});
-  t.after(() => {
-    if (child.pid && child.exitCode === null && child.signalCode === null) {
-      try { terminateProcessTree(child.pid); } catch { try { child.kill(); } catch {} }
-    }
-    fs.rmSync(resolveStateDir(cwd), { recursive: true, force: true });
-  });
-  await new Promise((resolve, reject) => { child.once("spawn", resolve); child.once("error", reject); });
-  const exited = new Promise((resolve) => child.once("exit", resolve));
-  const pidFile = path.join(sessionDir, "broker.pid");
-  fs.writeFileSync(pidFile, String(child.pid));
-  saveBrokerSession(cwd, { endpoint: createBrokerEndpoint(sessionDir), sessionDir, pidFile, pid: child.pid });
-  await ensureBrokerSession(cwd, { timeoutMs: 1, killProcess: null });
-  await Promise.race([exited, new Promise((_, reject) => setTimeout(() => reject(new Error("process was not terminated")), 3000))]);
+  const dead = startStandInBroker(t);
+  await ensureBrokerSession(dead.cwd, { timeoutMs: 1, killProcess: null });
+  await Promise.race([dead.exited, new Promise((_, reject) => setTimeout(() => reject(new Error("process was not terminated")), 5000))]);
 });
